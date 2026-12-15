@@ -147,10 +147,19 @@ public class Backend {
     }
 
     public static Result startDownload(String url, String quality) {
+        return startDownload(url, quality, "");
+    }
+
+    /** Start using a cached probe (cacheKey from a previous /api/probe): the
+     *  server skips re-extracting the video, so the download starts instantly. */
+    public static Result startDownload(String url, String quality, String cacheKey) {
         JSONObject b = new JSONObject();
         try {
             b.put("url", url);
             b.put("quality", quality);
+            if (cacheKey != null && !cacheKey.isEmpty()) {
+                b.put("cache_key", cacheKey);
+            }
         } catch (Exception ignored) {
         }
         return http("POST", "/api/download", b, 10000, 15000);

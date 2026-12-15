@@ -1,18 +1,26 @@
 package com.ub.downloader;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /** Downloads tab: local records mirrored from backend jobs. */
 public class DownloadsTab {
@@ -22,6 +30,7 @@ public class DownloadsTab {
     private final ListView listView;
     private final Adapter adapter = new Adapter();
     private List<DbHelper.DownloadItem> items = new ArrayList<>();
+    private static final Map<String, Bitmap> THUMB_CACHE = new HashMap<>();
 
     public DownloadsTab(final MainActivity activity) {
         this.act = activity;
@@ -99,13 +108,70 @@ public class DownloadsTab {
                 sb.append(" • ").append(MainActivity.formatSize(d.downloadedBytes))
                         .append(" / ").append(MainActivity.formatSize(d.totalBytes));
             }
+            if (d.etaText != null && !d.etaText.isEmpty() && !"Unknown".equals(d.etaText)) {
+                sb.append(" • ETA ").append(d.etaText);
+            }
             return sb.toString();
         }
         if ("QUEUED".equals(d.status)) return "Queued…";
         if ("COMPLETED".equals(d.status)) return "Completed";
-        if ("STOPPED".equals(d.status)) return "Stopped";
+        if ("STOPPED".equals(d.status)) return "Paused — tap Retry to resume";
         if ("FAILED".equals(d.status)) return "Failed";
         return d.status;
+    }
+
+    private void loadThumbnail(final String url, final ImageView iv) {
+        iv.setTag(url);
+        if (url == null || url.isEmpty()) {
+            iv.setImageDrawable(null);
+            return;
+        }
+        Bitmap cached;
+        synchronized (THUMB_CACHE) {
+            cached = THUMB_CACHE.get(url);
+        }
+        if (cached != null) {
+            iv.setImageBitmap(cached);
+            return;
+        }
+        new Thread(() -> {
+            Bitmap bmp = null;
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(15000);
+                InputStream in = conn.getInputStream();
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inJustDecodeBounds = true;
+                BitmapFactory.decodeStream(in, null, opts);
+                in.close();
+                conn.disconnect();
+                int sample = 1;
+                while (opts.outWidth / (sample * 2) >= 240 && sample < 16) sample *= 2;
+                opts.inSampleSize = sample;
+                opts.inJustDecodeBounds = false;
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(15000);
+                in = conn.getInputStream();
+                bmp = BitmapFactory.decodeStream(in, null, opts);
+                in.close();
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            if (bmp != null) {
+                synchronized (THUMB_CACHE) {
+                    if (THUMB_CACHE.size() > 60) THUMB_CACHE.clear();
+                    THUMB_CACHE.put(url, bmp);
+                }
+                final Bitmap b = bmp;
+                act.runOnUiThread(() -> {
+                    if (url.equals(iv.getTag())) iv.setImageBitmap(b);
+                });
+            }
+        }).start();
     }
 
     private class Adapter extends BaseAdapter {
@@ -125,10 +191,33 @@ public class DownloadsTab {
             card.setClickable(true);
 
             String title = (d.title != null && !d.title.isEmpty()) ? d.title : d.url;
+
+            LinearLayout topRow = new LinearLayout(act);
+            topRow.setOrientation(LinearLayout.HORIZONTAL);
+            topRow.setGravity(Gravity.CENTER_VERTICAL);
+            card.addView(topRow);
+
+            ImageView thumb = new ImageView(act);
+            thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            thumb.setBackground(Ui.rounded(act, Ui.CARD_2, 10));
+            LinearLayout.LayoutParams thumbLp = new LinearLayout.LayoutParams(
+                    Ui.dp(act, 92), Ui.dp(act, 64));
+            thumbLp.rightMargin = Ui.dp(act, 12);
+            thumb.setLayoutParams(thumbLp);
+            topRow.addView(thumb);
+            loadThumbnail(d.thumbnailUrl, thumb);
+
+            LinearLayout texts = new LinearLayout(act);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams textsLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            texts.setLayoutParams(textsLp);
+            topRow.addView(texts);
+
             TextView titleView = Ui.text(act, title, 15.5f, Ui.TEXT, true);
             titleView.setMaxLines(2);
             titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            card.addView(titleView);
+            texts.addView(titleView);
 
             LinearLayout metaRow = new LinearLayout(act);
             metaRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -146,14 +235,14 @@ public class DownloadsTab {
             fmtLp.gravity = Gravity.CENTER_VERTICAL;
             fmt.setLayoutParams(fmtLp);
             metaRow.addView(fmt);
-            card.addView(metaRow);
+            texts.addView(metaRow);
 
             TextView statusView = Ui.text(act, statusLabel(d), 13.5f,
                     "FAILED".equals(d.status) ? Ui.RED
                             : "COMPLETED".equals(d.status) ? Ui.GREEN_BRIGHT : Ui.TEXT_MID, true);
             LinearLayout.LayoutParams stLp = Ui.matchWrap(act, 8, 0);
             statusView.setLayoutParams(stLp);
-            card.addView(statusView);
+            texts.addView(statusView);
 
             if ("DOWNLOADING".equals(d.status) || "QUEUED".equals(d.status)) {
                 ProgressBar bar = new ProgressBar(act, null,
@@ -215,6 +304,14 @@ public class DownloadsTab {
                 cancel.setLayoutParams(cLp);
                 cancel.setOnClickListener(v -> act.cancelDownload(d));
                 btnRow.addView(cancel);
+            }
+            if ("COMPLETED".equals(d.status) && d.filename != null && !d.filename.isEmpty()) {
+                Button open = Ui.ghostButton(act, "▶ Open");
+                open.setTextSize(13);
+                open.setLayoutParams(new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(act, 42)));
+                open.setOnClickListener(v -> act.openBackendFile(d.filename));
+                btnRow.addView(open);
             }
             if (btnRow.getChildCount() > 0) card.addView(btnRow);
             return card;

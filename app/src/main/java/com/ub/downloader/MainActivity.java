@@ -250,10 +250,19 @@ public class MainActivity extends Activity {
         if (quality == null || quality.isEmpty()) {
             quality = prefs.getString("quality", "720");
         }
+        String cacheKey = intent.getStringExtra("start_cache_key");
+        String title = intent.getStringExtra("start_title");
+        String thumb = intent.getStringExtra("start_thumbnail");
         intent.removeExtra("start_url");
         intent.removeExtra("start_quality");
+        intent.removeExtra("start_cache_key");
+        intent.removeExtra("start_title");
+        intent.removeExtra("start_thumbnail");
         switchTab(1);
-        startDownloadFlow(url, quality);
+        startDownloadFlow(url, quality,
+                cacheKey == null ? "" : cacheKey,
+                title == null ? "" : title,
+                thumb == null ? "" : thumb);
     }
 
     private void handleIntent(Intent intent) {
@@ -270,7 +279,7 @@ public class MainActivity extends Activity {
         if (url != null && !url.isEmpty()) {
             if (homeTab != null) homeTab.setUrlText(url);
             switchTab(0);
-            UiToast.show(this, "Link received from share — tap Download");
+            UiToast.show(this, "Link received — getting video info…");
         }
     }
 
@@ -297,36 +306,47 @@ public class MainActivity extends Activity {
     // ---------- Download flow ----------
 
     void startDownloadFromHome() {
-        final String url = extractUrl(homeTab.getUrlText());
-        if (url == null || url.isEmpty()) {
-            UiToast.show(this, "Please paste a video link first");
-            return;
-        }
-        startDownloadFlow(url, homeTab.getSelectedQuality());
+        if (homeTab != null) homeTab.onDownloadPressed();
     }
 
     void startDownloadFlow(final String url, final String quality) {
-        homeTab.setStatus("Checking server and video info (updated yt-dlp)…");
+        startDownloadFlow(url, quality, "", "", "");
+    }
+
+    /**
+     * Start a download. When cacheKey comes from an earlier probe (Home
+     * auto-parse or the share sheet), the redundant second probe is skipped
+     * and the server starts downloading instantly from the cached info.
+     */
+    void startDownloadFlow(final String url, final String quality, final String cacheKey,
+                           final String knownTitle, final String thumbnail) {
+        final boolean hasCache = cacheKey != null && !cacheKey.isEmpty();
+        homeTab.setStatus(hasCache ? "Starting download…"
+                : "Checking server and video info (updated yt-dlp)…");
         new Thread(() -> {
             if (!Backend.ensureServer()) {
                 homeTab.setStatus("Server is off. Allow UB Downloader in KernelSU, "
                         + "or try again in 1 minute (the watchdog will start it).");
                 return;
             }
-            Backend.Result probe = Backend.probe(url);
-            String title = url;
-            if (probe.ok && probe.json != null) {
-                title = probe.json.optString("title", url);
+            String title = (knownTitle != null && !knownTitle.isEmpty()) ? knownTitle : url;
+            Backend.Result probe = null;
+            if (!hasCache) {
+                probe = Backend.probe(url);
+                if (probe.ok && probe.json != null) {
+                    title = probe.json.optString("title", url);
+                }
             }
-            final long localId = db.insertDownload(url, title, quality, formatLabel(quality));
-            if (!probe.ok) {
+            final long localId = db.insertDownload(url, title, quality, formatLabel(quality),
+                    thumbnail == null ? "" : thumbnail);
+            if (!hasCache && probe != null && !probe.ok) {
                 db.updateDownload(localId, null, "FAILED", 0, null, 0, probe.error);
                 homeTab.setStatus("Failed: " + firstLine(probe.error));
                 refreshTabs();
                 return;
             }
             homeTab.setStatus("Download starting: " + title);
-            Backend.Result started = Backend.startDownload(url, quality);
+            Backend.Result started = Backend.startDownload(url, quality, hasCache ? cacheKey : "");
             String backendId = started.ok && started.json != null
                     ? started.json.optString("id", "") : "";
             if (backendId.isEmpty()) {
@@ -399,7 +419,7 @@ public class MainActivity extends Activity {
                     long size = j.optLong("size", 0);
                     if ("done".equals(st)) {
                         db.updateProgress(localId, backendId, "COMPLETED", 100,
-                                filename, size, "", size, size, "");
+                                filename, size, "", size, size, "", "");
                         String src = "Video";
                         try {
                             for (DbHelper.DownloadItem d : db.getDownloads()) {
@@ -423,7 +443,8 @@ public class MainActivity extends Activity {
                                 filename.isEmpty() ? null : filename, size, "",
                                 j.optLong("downloaded_bytes", 0),
                                 j.optLong("total_bytes", 0),
-                                j.optString("speed_text", ""));
+                                j.optString("speed_text", ""),
+                                j.optString("eta_text", ""));
                     }
                     downloadsTabRefreshSafe();
                     Thread.sleep(2000);

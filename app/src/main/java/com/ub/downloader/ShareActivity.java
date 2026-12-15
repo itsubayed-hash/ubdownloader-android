@@ -40,6 +40,9 @@ public class ShareActivity extends Activity {
     }
 
     private String url;
+    private String cacheKey = "";
+    private String parsedTitle = "";
+    private String parsedThumb = "";
     private String selectedQuality = "720";
     private final List<Option> options = new ArrayList<>();
 
@@ -178,6 +181,8 @@ public class ShareActivity extends Activity {
         if (probe.ok && probe.json != null) {
             JSONObject j = probe.json;
             String title = j.optString("title", "Video");
+            parsedTitle = title;
+            cacheKey = j.optString("cache_key", "");
             titleText.setText(title);
             String uploader = j.optString("uploader", "");
             long duration = j.optLong("duration", 0);
@@ -211,6 +216,7 @@ public class ShareActivity extends Activity {
             options.add(makeOption("mp3", "Audio MP3", j.optLong("audio_filesize", 0)));
 
             String thumbUrl = j.optString("thumbnail", "");
+            parsedThumb = thumbUrl;
             if (!thumbUrl.isEmpty()) {
                 loadThumbnail(thumbUrl);
             }
@@ -337,6 +343,9 @@ public class ShareActivity extends Activity {
         Intent i = new Intent(this, MainActivity.class);
         i.putExtra("start_url", url);
         i.putExtra("start_quality", selectedQuality);
+        i.putExtra("start_cache_key", cacheKey);
+        i.putExtra("start_title", parsedTitle);
+        i.putExtra("start_thumbnail", parsedThumb);
         i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         startActivity(i);
         finish();

@@ -26,6 +26,8 @@ public class DbHelper extends SQLiteOpenHelper {
         public long downloadedBytes = 0;
         public long totalBytes = 0;
         public String speedText = "";
+        public String etaText = "";
+        public String thumbnailUrl = "";
         public String error = "";
         public long createdAt = 0;
     }
@@ -39,7 +41,7 @@ public class DbHelper extends SQLiteOpenHelper {
     }
 
     public DbHelper(Context ctx) {
-        super(ctx, "ub_downloader.db", null, 2);
+        super(ctx, "ub_downloader.db", null, 3);
     }
 
     @Override
@@ -58,6 +60,8 @@ public class DbHelper extends SQLiteOpenHelper {
                 + "downloaded_bytes INTEGER DEFAULT 0,"
                 + "total_bytes INTEGER DEFAULT 0,"
                 + "speed_text TEXT,"
+                + "eta_text TEXT,"
+                + "thumbnail_url TEXT,"
                 + "error TEXT,"
                 + "created_at INTEGER)");
         db.execSQL("CREATE TABLE history ("
@@ -83,15 +87,33 @@ public class DbHelper extends SQLiteOpenHelper {
                 }
             }
         }
+        if (oldV < 3) {
+            String[] cols3 = {
+                    "ALTER TABLE downloads ADD COLUMN eta_text TEXT",
+                    "ALTER TABLE downloads ADD COLUMN thumbnail_url TEXT",
+            };
+            for (String sql : cols3) {
+                try {
+                    db.execSQL(sql);
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     public long insertDownload(String url, String title, String quality, String formatLabel) {
+        return insertDownload(url, title, quality, formatLabel, "");
+    }
+
+    public long insertDownload(String url, String title, String quality, String formatLabel,
+                               String thumbnailUrl) {
         SQLiteDatabase db = getWritableDatabase();
         ContentValues v = new ContentValues();
         v.put("url", url);
         v.put("title", title);
         v.put("quality", quality);
         v.put("format_label", formatLabel);
+        v.put("thumbnail_url", thumbnailUrl == null ? "" : thumbnailUrl);
         v.put("status", "QUEUED");
         v.put("created_at", System.currentTimeMillis());
         long id = db.insert("downloads", null, v);
@@ -115,7 +137,8 @@ public class DbHelper extends SQLiteOpenHelper {
 
     public void updateProgress(long id, String backendId, String status, double progress,
                                String filename, long sizeBytes, String error,
-                               long downloadedBytes, long totalBytes, String speedText) {
+                               long downloadedBytes, long totalBytes, String speedText,
+                               String etaText) {
         SQLiteDatabase db = getWritableDatabase();
         ContentValues v = new ContentValues();
         if (backendId != null) v.put("backend_id", backendId);
@@ -127,6 +150,7 @@ public class DbHelper extends SQLiteOpenHelper {
         v.put("downloaded_bytes", downloadedBytes);
         v.put("total_bytes", totalBytes);
         v.put("speed_text", speedText == null ? "" : speedText);
+        v.put("eta_text", etaText == null ? "" : etaText);
         db.update("downloads", v, "id=?", new String[]{String.valueOf(id)});
         db.close();
     }
@@ -159,6 +183,10 @@ public class DbHelper extends SQLiteOpenHelper {
             d.downloadedBytes = c.getLong(c.getColumnIndexOrThrow("downloaded_bytes"));
             d.totalBytes = c.getLong(c.getColumnIndexOrThrow("total_bytes"));
             d.speedText = s(c.getString(c.getColumnIndexOrThrow("speed_text")));
+            int etaIdx = c.getColumnIndex("eta_text");
+            d.etaText = etaIdx >= 0 ? s(c.getString(etaIdx)) : "";
+            int thumbIdx = c.getColumnIndex("thumbnail_url");
+            d.thumbnailUrl = thumbIdx >= 0 ? s(c.getString(thumbIdx)) : "";
             d.error = s(c.getString(c.getColumnIndexOrThrow("error")));
             d.createdAt = c.getLong(c.getColumnIndexOrThrow("created_at"));
             out.add(d);

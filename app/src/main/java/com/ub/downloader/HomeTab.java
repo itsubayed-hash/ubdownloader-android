@@ -5,7 +5,11 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -15,6 +19,9 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -30,6 +37,23 @@ public class HomeTab {
     private final LinearLayout recentList;
     private final List<TextView> qualityChips = new ArrayList<>();
     private String selectedQuality = "720";
+
+    // SnapTube-style parsed options, filled by the auto-parse after paste.
+    private static class Option {
+        String quality = "";
+        String label = "";
+        long totalSize = 0;
+    }
+
+    private final List<Option> parsedOptions = new ArrayList<>();
+    private String lastParsedUrl = "";
+    private String cacheKey = "";
+    private String parsedTitle = "";
+    private String parsedThumb = "";
+    private LinearLayout optionsList;
+    private TextView optionsTitle;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private Runnable pendingParse;
 
     private static final String[][] QUALITIES = {
             {"best", "Best Video"},
@@ -66,6 +90,23 @@ public class HomeTab {
         LinearLayout.LayoutParams urlLp = Ui.matchWrap(activity, 10, 0);
         urlInput.setLayoutParams(urlLp);
         root.addView(urlInput);
+        urlInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override public void afterTextChanged(Editable s) {
+                String u = MainActivity.extractUrl(s == null ? "" : s.toString());
+                if (pendingParse != null) uiHandler.removeCallbacks(pendingParse);
+                if (u != null && u.length() > 12 && !u.equals(lastParsedUrl)) {
+                    final String url = u;
+                    pendingParse = () -> parseUrl(url);
+                    uiHandler.postDelayed(pendingParse, 900);
+                }
+            }
+        });
 
         LinearLayout btnRow = new LinearLayout(activity);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -84,6 +125,7 @@ public class HomeTab {
                 CharSequence t = cm.getPrimaryClip().getItemAt(0).coerceToText(act);
                 if (t != null) {
                     setUrlText(t.toString().trim());
+                    parseUrl(t.toString());
                     return;
                 }
             }
@@ -97,7 +139,7 @@ public class HomeTab {
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 1.4f);
         dlLp.leftMargin = Ui.dp(activity, 6);
         dlBtn.setLayoutParams(dlLp);
-        dlBtn.setOnClickListener(v -> act.startDownloadFromHome());
+        dlBtn.setOnClickListener(v -> onDownloadPressed());
         btnRow.addView(dlBtn);
         root.addView(btnRow);
 
@@ -107,6 +149,18 @@ public class HomeTab {
         LinearLayout.LayoutParams stLp = Ui.matchWrap(activity, 10, 0);
         statusText.setLayoutParams(stLp);
         root.addView(statusText);
+
+        optionsTitle = Ui.sectionTitle(activity, "Available downloads");
+        LinearLayout.LayoutParams otLp = Ui.matchWrap(activity, 16, 0);
+        optionsTitle.setLayoutParams(otLp);
+        optionsTitle.setVisibility(View.GONE);
+        root.addView(optionsTitle);
+
+        optionsList = new LinearLayout(activity);
+        optionsList.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams olLp = Ui.matchWrap(activity, 8, 0);
+        optionsList.setLayoutParams(olLp);
+        root.addView(optionsList);
 
         TextView worksLabel = Ui.text(activity, "Works with", 13, Ui.TEXT_MID, true);
         LinearLayout.LayoutParams wlLp = Ui.matchWrap(activity, 18, 0);
@@ -262,6 +316,7 @@ public class HomeTab {
         selectedQuality = q;
         act.prefs.edit().putString("quality", q).apply();
         styleQualityChips();
+        renderParsedOptions();
     }
 
     private void styleQualityChips() {
@@ -276,6 +331,158 @@ public class HomeTab {
 
     public void setStatus(final String msg) {
         act.runOnUiThread(() -> statusText.setText(msg == null ? "" : msg));
+    }
+
+    /** Download button: parse first if needed, otherwise start instantly from the probe cache. */
+    public void onDownloadPressed() {
+        final String url = MainActivity.extractUrl(getUrlText());
+        if (url == null || url.isEmpty()) {
+            UiToast.show(act, "Please paste a video link first");
+            return;
+        }
+        if (!url.equals(lastParsedUrl) || parsedOptions.isEmpty()) {
+            parseUrl(url);
+            return;
+        }
+        act.startDownloadFlow(url, selectedQuality, cacheKey, parsedTitle, parsedThumb);
+    }
+
+    private void parseUrl(final String rawUrl) {
+        final String url = MainActivity.extractUrl(rawUrl);
+        if (url == null || url.isEmpty()) return;
+        setStatus("Getting video info…");
+        new Thread(() -> {
+            Backend.Result probe;
+            if (Backend.ensureServer()) {
+                probe = Backend.probe(url);
+            } else {
+                probe = new Backend.Result();
+                probe.ok = false;
+                probe.error = "Server is off. Allow UB Downloader in KernelSU, "
+                        + "or try again in 1 minute (the watchdog will start it).";
+            }
+            final Backend.Result result = probe;
+            act.runOnUiThread(() -> applyProbe(url, result));
+        }).start();
+    }
+
+    private void applyProbe(String url, Backend.Result probe) {
+        if (!probe.ok || probe.json == null) {
+            setStatus("Failed: " + firstLineText(probe.error));
+            return;
+        }
+        JSONObject j = probe.json;
+        lastParsedUrl = url;
+        cacheKey = j.optString("cache_key", "");
+        parsedTitle = j.optString("title", "Video");
+        parsedThumb = j.optString("thumbnail", "");
+        parsedOptions.clear();
+        parsedOptions.add(makeOption("best", "Best Video", j.optLong("best_filesize", 0)));
+        JSONArray arr = j.optJSONArray("size_options");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                parsedOptions.add(makeOption(o.optString("quality", ""),
+                        o.optString("label", o.optString("quality", "")),
+                        o.optLong("total_filesize", 0)));
+            }
+        }
+        parsedOptions.add(makeOption("mp3", "Audio MP3", j.optLong("audio_filesize", 0)));
+
+        String pref = act.prefs.getString("quality", "720");
+        boolean picked = false;
+        for (Option o : parsedOptions) {
+            if (o.quality.equals(pref)) {
+                selectedQuality = pref;
+                picked = true;
+                break;
+            }
+        }
+        if (!picked) {
+            for (Option o : parsedOptions) {
+                if ("720".equals(o.quality)) {
+                    selectedQuality = "720";
+                    picked = true;
+                    break;
+                }
+            }
+            if (!picked && !parsedOptions.isEmpty()) selectedQuality = parsedOptions.get(0).quality;
+        }
+        styleQualityChips();
+        renderParsedOptions();
+        String uploader = j.optString("uploader", "");
+        setStatus(parsedTitle + (uploader.isEmpty() ? "" : "  •  " + uploader)
+                + "\nTap a quality's download button, or tap Download below.");
+    }
+
+    private Option makeOption(String q, String label, long size) {
+        Option o = new Option();
+        o.quality = q;
+        o.label = label;
+        o.totalSize = size;
+        return o;
+    }
+
+    private void renderParsedOptions() {
+        if (optionsList == null) return;
+        optionsList.removeAllViews();
+        optionsTitle.setVisibility(parsedOptions.isEmpty() ? View.GONE : View.VISIBLE);
+        for (final Option o : parsedOptions) {
+            final boolean sel = o.quality.equals(selectedQuality);
+            LinearLayout row = new LinearLayout(act);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(sel
+                    ? Ui.ripple(Ui.brandGradient(act, 14), Color.WHITE)
+                    : Ui.ripple(Ui.roundedStroke(act, Ui.CARD, Ui.STROKE, 14), Ui.CYAN));
+            int ph = Ui.dp(act, 14);
+            row.setPadding(ph, Ui.dp(act, 11), ph, Ui.dp(act, 11));
+            LinearLayout.LayoutParams rowLp = Ui.matchWrap(act, 0, 0);
+            rowLp.bottomMargin = Ui.dp(act, 8);
+            row.setLayoutParams(rowLp);
+            row.setClickable(true);
+
+            int fg = sel ? Color.parseColor("#081120") : Ui.TEXT;
+            int fgMid = sel ? Color.parseColor("#26324D") : Ui.TEXT_MID;
+            row.addView(Ui.text(act, sel ? "◉" : "○", 17, fg, true));
+
+            LinearLayout texts = new LinearLayout(act);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            tLp.leftMargin = Ui.dp(act, 10);
+            texts.addView(Ui.text(act, o.label, 15.5f, fg, true));
+            texts.addView(Ui.text(act,
+                    o.totalSize > 0 ? "≈ " + MainActivity.formatSize(o.totalSize) : "Size unknown",
+                    12.5f, fgMid, false));
+            row.addView(texts);
+
+            TextView dl = Ui.text(act, "⬇", 20, sel ? Color.parseColor("#081120") : Ui.CYAN, true);
+            int dlp = Ui.dp(act, 8);
+            dl.setPadding(dlp, dlp, dlp, dlp);
+            dl.setOnClickListener(v -> {
+                selectedQuality = o.quality;
+                act.prefs.edit().putString("quality", o.quality).apply();
+                styleQualityChips();
+                act.startDownloadFlow(lastParsedUrl, o.quality, cacheKey, parsedTitle, parsedThumb);
+            });
+            row.addView(dl);
+
+            row.setOnClickListener(v -> {
+                selectedQuality = o.quality;
+                act.prefs.edit().putString("quality", o.quality).apply();
+                styleQualityChips();
+                renderParsedOptions();
+            });
+            optionsList.addView(row);
+        }
+    }
+
+    private static String firstLineText(String s) {
+        if (s == null) return "could not get video info";
+        int i = s.indexOf('\n');
+        return i >= 0 ? s.substring(0, i) : s;
     }
 
     public void refresh() {
